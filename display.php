@@ -40,9 +40,17 @@ header('Cache-Control: no-store');   // so a restarted TV browser always loads t
     .ph.on { opacity: 1; }
 
     .caption { padding: calc(1.6vmin / var(--k)) calc(2vmin / var(--k)); text-align: center; }
+    .row { display: flex; align-items: center; justify-content: center; min-width: 0; }
     .name {
+      min-width: 0;
       font-size: max(14px, calc(5.5vmin / var(--k))); font-weight: 700; line-height: 1.15;
       white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .badge {                       /* "Not Active" label shown next to the name of a past visitor */
+      flex: none; margin-left: calc(1.8vmin / var(--k));
+      padding: calc(.5vmin / var(--k)) calc(1.5vmin / var(--k));
+      font-size: max(11px, calc(2.8vmin / var(--k))); font-weight: 600; white-space: nowrap;
+      color: #d1d5db; background: #374151; border-radius: 99px;
     }
     .timer {
       margin-top: calc(.6vmin / var(--k));
@@ -59,12 +67,12 @@ header('Cache-Control: no-store');   // so a restarted TV browser always loads t
     }
     .dot.on { background: #fff; }
 
-    #idle {
+    #welcome {
       position: fixed; top: 0; right: 0; bottom: 0; left: 0; padding: 8vmin; text-align: center;
       display: flex; flex-direction: column; align-items: center; justify-content: center; color: #9ca3af;
     }
-    #idle h1 { margin: 0 0 2vmin; font-size: 7vmin; color: #e5e7eb; }
-    #idle p  { margin: 0; font-size: 3.6vmin; }
+    #welcome h1 { margin: 0 0 2vmin; font-size: 7vmin; color: #e5e7eb; }
+    #welcome p  { margin: 0; font-size: 3.6vmin; }
 
     #conn {
       position: fixed; right: 2vmin; bottom: 1.5vmin; padding: .6vmin 1.6vmin; font-size: 2vmin;
@@ -75,7 +83,8 @@ header('Cache-Control: no-store');   // so a restarted TV browser always loads t
 <body>
   <div id="stage"></div>
 
-  <div id="idle">
+  <!-- Only shown when the database has no photos that can be displayed at all -->
+  <div id="welcome" hidden>
     <h1>Welcome!</h1>
     <p>Check in with your mobile number to see your photos here.</p>
   </div>
@@ -83,18 +92,22 @@ header('Cache-Control: no-store');   // so a restarted TV browser always loads t
   <div id="conn" hidden>Reconnecting…</div>
 
   <script>
-    const POLL_MS   = 3000;    // how often to look for new check-ins
-    const SWITCH_MS = 30000;   // how long each person is shown inside a group of 3
-    const PHOTO_MS  = 4000;    // how long each photo of one person is shown
+    const POLL_MS   = 3000;            // how often to look for new check-ins
+    const SWITCH_MS = 30000;           // how long each person is shown inside a group of 3
+    const PHOTO_MS  = 4000;            // how long each photo of one person is shown
+    const IDLE_MS   = 5 * 60 * 1000;   // how long one "Not Active" past visitor is shown before picking another
 
-    const stage  = document.getElementById('stage');
-    const idleEl = document.getElementById('idle');
-    const connEl = document.getElementById('conn');
+    const stage     = document.getElementById('stage');
+    const welcomeEl = document.getElementById('welcome');
+    const connEl    = document.getElementById('conn');
 
-    const people = new Map();  // id -> { id, name, photos[], expiresAt (performance.now() ms), order }
+    // id -> { id, name, photos[], expiresAt (performance.now() ms), order, idle?, nextRequested? }
+    // Real check-ins and the single "Not Active" past visitor live in the same map; idle = true marks the latter.
+    const people = new Map();
     let groups   = [];         // each group = one cell on screen; it holds 1 to 3 people
     let orderSeq = 0;
     let firstLoad = true;
+    let showWelcome = false;   // true only when the server says there is nothing to show at all
 
     const el = (tag, cls, text) => {
       const e = document.createElement(tag);
@@ -111,14 +124,18 @@ header('Cache-Control: no-store');   // so a restarted TV browser always loads t
       const a = el('img', 'ph'), b = el('img', 'ph');
       a.alt = ''; b.alt = '';
       photo.append(a, b);
-      const cap = el('div', 'caption');
-      const nameEl = el('div', 'name'), timerEl = el('div', 'timer'), dotsEl = el('div', 'dots');
-      cap.append(nameEl, timerEl, dotsEl);
+
+      const cap = el('div', 'caption'), row = el('div', 'row');
+      const nameEl = el('div', 'name'), badgeEl = el('span', 'badge', 'Not Active');
+      const timerEl = el('div', 'timer'), dotsEl = el('div', 'dots');
+      badgeEl.hidden = true;
+      row.append(nameEl, badgeEl);
+      cap.append(row, timerEl, dotsEl);
       card.append(photo, cap);
       cell.append(card);
       return {
         ids: ids, idx: 0, nextSwitch: 0, cell: cell, imgs: [a, b], front: 0, token: 0, curSrc: '',
-        photoIdx: 0, nextPhoto: 0, nameEl: nameEl, timerEl: timerEl, dotsEl: dotsEl, shownSecs: -1
+        photoIdx: 0, nextPhoto: 0, nameEl: nameEl, badgeEl: badgeEl, timerEl: timerEl, dotsEl: dotsEl, shownKey: ''
       };
     }
 
@@ -142,17 +159,23 @@ header('Cache-Control: no-store');   // so a restarted TV browser always loads t
       g.ids.forEach((_, i) => g.dotsEl.appendChild(el('span', 'dot' + (i === g.idx ? ' on' : ''))));
     }
 
-    function paintTimer(g, now) {
+    // Countdown for people who checked in; a "Not Active" label next to the name for past visitors
+    function paintStatus(g, now) {
       const p = people.get(g.ids[g.idx]);
       if (!p) return;
-      const secs = Math.max(0, Math.ceil((p.expiresAt - now) / 1000));
-      if (secs === g.shownSecs) return;
-      g.shownSecs = secs;
-      g.timerEl.textContent = fmt(secs) + ' left';
-      g.timerEl.className = 'timer' + (secs <= 10 ? ' crit' : secs <= 60 ? ' warn' : '');
+      const key = p.idle ? 'idle' : String(Math.max(0, Math.ceil((p.expiresAt - now) / 1000)));
+      if (key === g.shownKey) return;
+      g.shownKey = key;
+      g.badgeEl.hidden = !p.idle;
+      g.timerEl.hidden = !!p.idle;
+      if (!p.idle) {
+        const secs = Number(key);
+        g.timerEl.textContent = fmt(secs) + ' left';
+        g.timerEl.className = 'timer' + (secs <= 10 ? ' crit' : secs <= 60 ? ' warn' : '');
+      }
     }
 
-    // Show whoever g.idx points at: name, timer, dots and their first photo
+    // Show whoever g.idx points at: name, status, dots and their first photo
     function renderCell(g) {
       const p = people.get(g.ids[g.idx]);
       if (!p) return;
@@ -160,16 +183,16 @@ header('Cache-Control: no-store');   // so a restarted TV browser always loads t
       g.nameEl.textContent = p.name;
       g.photoIdx = 0;
       g.nextPhoto = now + PHOTO_MS;
-      g.shownSecs = -1;
+      g.shownKey = '';
       renderDots(g);
-      paintTimer(g, now);
+      paintStatus(g, now);
       showPhoto(g, p.photos[0]);
     }
 
     /* ----------------------------------------------------------- layout */
     function layout() {
       const n = groups.length;
-      idleEl.hidden = n > 0;
+      welcomeEl.hidden = !(n === 0 && showWelcome);
       if (!n) return;
 
       const cols = Math.ceil(Math.sqrt(n));     // 1->1x1, 2->2x1, 4->2x2, 5->3x2 ...
@@ -185,8 +208,8 @@ header('Cache-Control: no-store');   // so a restarted TV browser always loads t
 
     /*
      * Decides who sits in which cell.
-     *   1-2 people active -> one cell each (full screen / side by side)
-     *   3+ people active  -> cells of up to 3 people, rotating inside the cell
+     *   1-2 people on screen -> one cell each (full screen / side by side)
+     *   3+ people on screen  -> cells of up to 3 people, rotating inside the cell
      * Groups are edited in place (not rebuilt) so one person leaving doesn't reshuffle the whole screen.
      */
     function rebalance(newcomers) {
@@ -257,11 +280,15 @@ header('Cache-Control: no-store');   // so a restarted TV browser always loads t
     }
 
     /* ------------------------------------------------------------- feed */
-    function applyFeed(list) {
+    // data = { mode: 'active' | 'idle' | 'empty', people: [...], idle: {...} | null }
+    function applyFeed(data) {
+      const list = data.people || [];
+      const idle = data.mode === 'idle' ? data.idle : null;
       const now = performance.now();
       const seen = new Set(), newcomers = new Set();
       let changed = false;
 
+      // People who have checked in
       list.forEach(item => {
         if (!item.photos || !item.photos.length || item.remaining <= 0) return;
         seen.add(item.id);
@@ -277,42 +304,91 @@ header('Cache-Control: no-store');   // so a restarted TV browser always loads t
         } else {
           p.name = item.name;
           if (p.photos.join('|') !== item.photos.join('|')) { p.photos = item.photos; preload(item.photos); }
-          if (exp > p.expiresAt + 1500) p.expiresAt = exp;   // checked in again: timer restarts
+          if (p.idle) {                                      // the "Not Active" visitor just checked in for real
+            p.idle = false; p.nextRequested = false; p.expiresAt = exp;
+          } else if (exp > p.expiresAt + 1500) {
+            p.expiresAt = exp;                               // checked in again: timer restarts
+          }
         }
       });
 
-      // anyone the server no longer lists (consent withdrawn, photos taken down, expired)
+      // Nobody checked in: the server has picked one past visitor to show as "Not Active"
+      if (idle && idle.photos && idle.photos.length) {
+        seen.add(idle.id);
+        let p = people.get(idle.id);
+        if (!p) {
+          p = { id: idle.id, name: idle.name, photos: idle.photos, expiresAt: now + IDLE_MS,
+                order: ++orderSeq, idle: true, nextRequested: false };
+          people.set(p.id, p);
+          preload(idle.photos);
+          changed = true;
+        } else {
+          p.name = idle.name;
+          if (p.photos.join('|') !== idle.photos.join('|')) { p.photos = idle.photos; preload(idle.photos); }
+          if (p.expiresAt <= now) { p.expiresAt = now + IDLE_MS; p.nextRequested = false; }   // same visitor picked again
+        }
+      }
+
+      // Anyone the server no longer lists: expired, consent withdrawn, photos taken down,
+      // or the previous "Not Active" visitor being replaced / a real check-in taking over
       Array.from(people.keys()).forEach(id => {
         if (!seen.has(id)) { people.delete(id); changed = true; }
       });
 
+      showWelcome = (data.mode === 'empty');
       if (changed) rebalance(firstLoad ? new Set() : newcomers);
+      else layout();
+      groups.forEach(g => paintStatus(g, now));   // e.g. "Not Active" label -> countdown when someone checks in
       firstLoad = false;
     }
 
-    let fails = 0;
+    let fails = 0, inFlight = false, pollTimer = null;
+
+    function feedUrl() {
+      let idleId = 0, next = 0;
+      const now = performance.now();
+      people.forEach(p => {
+        if (p.idle) { idleId = p.id; if (p.expiresAt <= now) next = 1; }   // 5 minutes up: ask for someone else
+      });
+      return 'feed.php?idle=' + idleId + '&next=' + next;
+    }
+
     async function poll() {
+      if (inFlight) return;
+      inFlight = true;
+      clearTimeout(pollTimer);
       try {
-        const res = await fetch('feed.php', { cache: 'no-store' });
+        const res = await fetch(feedUrl(), { cache: 'no-store' });
         if (!res.ok) throw new Error('HTTP ' + res.status);
-        const data = await res.json();
-        applyFeed(data.people || []);
+        applyFeed(await res.json());
         fails = 0;
         connEl.hidden = true;
       } catch (err) {
         if (++fails >= 3) connEl.hidden = false;   // keep showing what we have; just flag the problem
       } finally {
-        setTimeout(poll, POLL_MS);
+        inFlight = false;
+        pollTimer = setTimeout(poll, POLL_MS);
       }
     }
+    const pollSoon = () => { if (!inFlight) poll(); };   // don't wait for the next 3 s slot
 
     /* ------------------------------------------------------------- tick */
     function tick() {
       const now = performance.now();
 
       let expired = false;
-      people.forEach((p, id) => { if (p.expiresAt <= now) { people.delete(id); expired = true; } });
-      if (expired) rebalance(new Set());
+      people.forEach((p, id) => {
+        if (p.idle) {
+          // A past visitor stays up until the server hands us the next one, so there is no blank gap
+          if (p.expiresAt <= now && !p.nextRequested) { p.nextRequested = true; pollSoon(); }
+          return;
+        }
+        if (p.expiresAt <= now) { people.delete(id); expired = true; }
+      });
+      if (expired) {
+        rebalance(new Set());
+        if (!people.size) pollSoon();           // last person just left: fetch a "Not Active" visitor right away
+      }
 
       groups.forEach(g => {
         if (g.ids.length > 1 && now >= g.nextSwitch) {      // rotate to the next person in this cell
@@ -328,7 +404,7 @@ header('Cache-Control: no-store');   // so a restarted TV browser always loads t
           g.nextPhoto = now + PHOTO_MS;
           showPhoto(g, p.photos[g.photoIdx]);
         }
-        paintTimer(g, now);
+        paintStatus(g, now);
       });
     }
 

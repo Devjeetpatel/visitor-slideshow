@@ -1,5 +1,13 @@
-# Visitor Photo Slideshow
+# LINKS : 
 
+  Full Chat Transcript Reference: [https://claude.ai/share/679e7547-3fc3-4091-86f3-56b556deb36a](https://claude.ai/share/679e7547-3fc3-4091-86f3-56b556deb36a)
+
+  live URL [https://jeetpatel.site.je](https://jeetpatel.site.je)
+
+  Display URL [https://jeetpatel.site.je/display.php](https://jeetpatel.site.je/display.php)
+
+
+# Visitor Photo Slideshow
 A web application for events where visitors check in from their phones, upload or capture photos, and immediately see their photos appear on a live TV or computer display. Returning visitors are recognized by their mobile number and can replay their earlier photos with one tap.
 
 ## Features
@@ -42,7 +50,7 @@ A web application for events where visitors check in from their phones, upload o
 Ensure you have PHP 8.1+ (with `pdo_mysql`, `mysqli`, and `gd` enabled) and MariaDB/MySQL installed.
 
 Update your `php.ini` so PHP allows multi-photo uploads up to 5 MB each:
-```ini
+
 upload_max_filesize = 5M
 post_max_size = 60M
 
